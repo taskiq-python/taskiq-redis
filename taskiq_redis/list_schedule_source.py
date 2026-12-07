@@ -216,18 +216,16 @@ class ListRedisScheduleSource(ScheduleSource):
             if timed:
                 buffer.extend(timed)
             while buffer:
-                schedules.extend(
-                    await redis.mget(
-                        (
-                            self._get_data_key(x.decode())
-                            for x in buffer[: self._buffer_size]
-                        ),
-                    ),
-                )
+                # Not MGET: the data keys span hash slots, which sharded
+                # servers refuse in a single command.
+                async with redis.pipeline(transaction=False) as pipe:
+                    for schedule_id in buffer[: self._buffer_size]:
+                        pipe.get(self._get_data_key(schedule_id.decode()))
+                    schedules.extend(await pipe.execute())
                 buffer = buffer[self._buffer_size :]
 
         return [
-            ScheduledTask.model_validate(self._serializer.loadb(schedule))  # type: ignore[arg-type]
+            ScheduledTask.model_validate(self._serializer.loadb(schedule))
             for schedule in schedules
             if schedule
         ]
