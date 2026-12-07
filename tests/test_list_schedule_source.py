@@ -3,6 +3,8 @@ import uuid
 
 import pytest
 from freezegun import freeze_time
+from redis.asyncio import Redis
+from redis.exceptions import ClusterCrossSlotError
 from taskiq import ScheduledTask
 
 from taskiq_redis.list_schedule_source import ListRedisScheduleSource
@@ -179,3 +181,28 @@ async def test_migration(redis_url: str) -> None:
     for old_schedule in old_schedules:
         with freeze_time(old_schedule.time):
             assert await source.get_schedules() == [old_schedule]
+
+
+@pytest.mark.anyio
+async def test_get_schedules_reads_each_data_key_on_its_own(
+    redis_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sharded servers refuse a multi-key command whose keys span slots."""
+
+    async def refuse_multi_key(*args: object, **kwargs: object) -> None:
+        raise ClusterCrossSlotError
+
+    monkeypatch.setattr(Redis, "mget", refuse_multi_key)
+    source = ListRedisScheduleSource(redis_url, prefix=uuid.uuid4().hex, buffer_size=2)
+    past = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=5)
+    schedules = [
+        ScheduledTask(task_name="test_task", labels={}, args=[], kwargs={}, time=past)
+        for _ in range(3)
+    ]
+    for schedule in schedules:
+        await source.add_schedule(schedule)
+
+    received = await source.get_schedules()
+
+    assert {s.schedule_id for s in received} == {s.schedule_id for s in schedules}
