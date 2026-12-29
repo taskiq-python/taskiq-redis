@@ -46,10 +46,11 @@ async def test_schedule_interval(redis_url: str) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("namespace", ["", "myapp:"])
 @freeze_time("2025-01-01 00:00:00")
-async def test_schedule_from_past(redis_url: str) -> None:
+async def test_schedule_from_past(redis_url: str, namespace: str) -> None:
     """Test adding a cron schedule."""
-    prefix = uuid.uuid4().hex
+    prefix = f"{namespace}{uuid.uuid4().hex}"
     source = ListRedisScheduleSource(redis_url, prefix=prefix)
     schedule = ScheduledTask(
         task_name="test_task",
