@@ -1,3 +1,4 @@
+import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from logging import getLogger
@@ -9,6 +10,7 @@ from typing import (
 )
 
 from redis.asyncio import BlockingConnectionPool, Connection, Redis, ResponseError
+from redis.exceptions import RedisError
 from taskiq import AckableMessage
 from taskiq.abc.broker import AsyncBroker
 from taskiq.abc.result_backend import AsyncResultBackend
@@ -268,6 +270,56 @@ class RedisStreamBroker(BaseRedisBroker):
 
         return _ack
 
+    async def _is_still_owned(
+        self,
+        redis_conn: Redis,
+        stream: str,
+        msg_id: bytes,
+        fetched_at: float,
+    ) -> bool:
+        """
+        Check that a fetched message was not reclaimed while it was waiting.
+
+        Messages are fetched in batches, so the last ones may wait longer than
+        `idle_timeout` before a worker takes them. By that time another worker
+        may have reclaimed and executed them.
+        """
+        waited_ms = (time.monotonic() - fetched_at) * 1000
+        if waited_ms < self.idle_timeout / 2:
+            return True
+        try:
+            pending = await redis_conn.xpending_range(
+                stream,
+                self.consumer_group_name,
+                min=msg_id,
+                max=msg_id,
+                count=1,
+            )
+            if not pending:
+                # Either another worker has already acknowledged the message, or
+                # its entry was trimmed or deleted. In the latter case nobody
+                # else can execute it, so it must not be skipped.
+                if await redis_conn.xrange(stream, min=msg_id, max=msg_id, count=1):
+                    logger.debug("Message %s is already acknowledged.", msg_id)
+                    return False
+                return True
+            if pending[0]["consumer"] != self.consumer_name.encode():
+                logger.debug("Message %s was taken by another worker.", msg_id)
+                return False
+            # Reset the idle time, because the message is about to be executed.
+            await redis_conn.xclaim(
+                stream,
+                self.consumer_group_name,
+                self.consumer_name,
+                min_idle_time=0,
+                message_ids=[msg_id],
+                justid=True,
+            )
+        except RedisError as exc:
+            # The owner is unknown, so prefer a repeated execution to a lost one.
+            logger.warning("Cannot check owner of message %s: %s", msg_id, exc)
+        return True
+
     async def listen(self) -> AsyncGenerator[AckableMessage, None]:
         """Listen to incoming messages."""
         async with Redis(connection_pool=self.connection_pool) as redis_conn:
@@ -286,8 +338,16 @@ class RedisStreamBroker(BaseRedisBroker):
                 )
                 if not fetched:
                     continue
+                fetched_at = time.monotonic()
                 for stream, msg_list in fetched:  # type: ignore[str-unpack]
                     for msg_id, msg in msg_list:  # type: ignore[str-unpack,union-attr]
+                        if not await self._is_still_owned(
+                            redis_conn,
+                            stream,  # type: ignore[arg-type]
+                            msg_id,  # type: ignore[arg-type]
+                            fetched_at,
+                        ):
+                            continue
                         logger.debug("Received message: %s", msg)
                         yield AckableMessage(
                             data=msg[b"data"],  # type: ignore[arg-type,index]
@@ -310,6 +370,7 @@ class RedisStreamBroker(BaseRedisBroker):
                     )
                     await lock.release()
                     results = await pipe.execute()
+                    fetched_at = time.monotonic()
                     pending = results[1]
 
                     logger.debug(
@@ -318,6 +379,13 @@ class RedisStreamBroker(BaseRedisBroker):
                         stream,
                     )
                     for msg_id, msg in pending[1]:
+                        if not await self._is_still_owned(
+                            redis_conn,
+                            stream,
+                            msg_id,
+                            fetched_at,
+                        ):
+                            continue
                         logger.debug("Received message: %s", msg)
                         yield AckableMessage(
                             data=msg[b"data"],

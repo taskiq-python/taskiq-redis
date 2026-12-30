@@ -1,5 +1,7 @@
 import asyncio
 import uuid
+from collections.abc import AsyncGenerator
+from typing import Any
 
 import pytest
 from redis.asyncio import Redis
@@ -466,4 +468,93 @@ async def test_unacknowledged_lock_timeout_in_stream_broker(
         lock_exists_after_timeout = await redis.exists(lock_key)
         assert lock_exists_after_timeout == 0, "Lock should be released after timeout"
 
+    await broker.shutdown()
+
+
+@pytest.mark.anyio
+async def test_waiting_messages_are_executed_once(
+    redis_url: str,
+    valid_broker_message: BrokerMessage,
+) -> None:
+    """
+    Test that a message reclaimed by another worker is not delivered again.
+
+    The first worker fetches the whole batch but is busy with the first message.
+    The second one reclaims the waiting messages, so the first must skip them.
+    """
+    params: dict[str, Any] = {
+        "url": redis_url,
+        "queue_name": uuid.uuid4().hex,
+        "consumer_group_name": uuid.uuid4().hex,
+        "idle_timeout": 300,
+        "xread_block": 50,
+    }
+    first, second = RedisStreamBroker(**params), RedisStreamBroker(**params)
+    await first.startup()
+    await second.startup()
+
+    def message(number: int) -> BrokerMessage:
+        return valid_broker_message.model_copy(
+            update={"message": str(number).encode()},
+        )
+
+    delivered: list[bytes] = []
+
+    async def consume(messages: AsyncGenerator[AckableMessage, None]) -> None:
+        async for received in messages:
+            await received.ack()  # type: ignore[misc]
+            delivered.append(received.data)
+
+    for number in range(5):
+        await first.kick(message(number))
+    first_listener = first.listen()
+    running = await first_listener.__anext__()
+    await running.ack()  # type: ignore[misc]
+    delivered.append(running.data)
+
+    # The first worker is still busy when the waiting messages become idle.
+    await asyncio.sleep(0.4)
+    await second.kick(message(5))
+    second_task = asyncio.create_task(consume(second.listen()))
+    await asyncio.sleep(0.3)
+
+    # Now it is free again and goes on with its batch.
+    first_task = asyncio.create_task(consume(first_listener))
+    await asyncio.sleep(0.3)
+    first_task.cancel()
+    second_task.cancel()
+
+    assert sorted(delivered) == [str(number).encode() for number in range(6)]
+    await first.shutdown()
+    await second.shutdown()
+
+
+@pytest.mark.anyio
+async def test_deleted_waiting_messages_are_not_lost(
+    redis_url: str,
+    valid_broker_message: BrokerMessage,
+) -> None:
+    """Test that fetched messages are delivered even if their entries are gone."""
+    queue_name = uuid.uuid4().hex
+    broker = RedisStreamBroker(
+        url=redis_url,
+        queue_name=queue_name,
+        consumer_group_name=uuid.uuid4().hex,
+        idle_timeout=200,
+    )
+    await broker.startup()
+    for _ in range(3):
+        await broker.kick(valid_broker_message)
+    messages = broker.listen()
+    await messages.__anext__()
+    await asyncio.sleep(0.3)
+
+    async with Redis(connection_pool=broker.connection_pool) as redis:
+        await redis.xtrim(queue_name, maxlen=0, approximate=False)
+        # Entries that no longer exist are dropped from the pending list.
+        await redis.xautoclaim(queue_name, broker.consumer_group_name, "other", 200)
+
+    for _ in range(2):
+        message = await asyncio.wait_for(messages.__anext__(), timeout=1)
+        assert message.data == valid_broker_message.message
     await broker.shutdown()
