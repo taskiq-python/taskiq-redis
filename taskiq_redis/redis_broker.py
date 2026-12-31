@@ -288,43 +288,68 @@ class RedisStreamBroker(BaseRedisBroker):
         if waited_ms < self.idle_timeout / 2:
             return True
         try:
-            pending = await redis_conn.xpending_range(
-                stream,
-                self.consumer_group_name,
-                min=msg_id,
-                max=msg_id,
-                count=1,
-            )
-            if not pending:
-                # Either another worker has already acknowledged the message, or
-                # its entry was trimmed or deleted. In the latter case nobody
-                # else can execute it, so it must not be skipped.
-                if await redis_conn.xrange(stream, min=msg_id, max=msg_id, count=1):
-                    logger.debug("Message %s is already acknowledged.", msg_id)
-                    return False
-                return True
-            if pending[0]["consumer"] != self.consumer_name.encode():
-                logger.debug("Message %s was taken by another worker.", msg_id)
-                return False
-            # Reset the idle time, because the message is about to be executed.
-            await redis_conn.xclaim(
-                stream,
-                self.consumer_group_name,
-                self.consumer_name,
-                min_idle_time=0,
-                message_ids=[msg_id],
-                justid=True,
-            )
+            return await self._renew_ownership(redis_conn, stream, msg_id)
         except RedisError as exc:
             # The owner is unknown, so prefer a repeated execution to a lost one.
             logger.warning("Cannot check owner of message %s: %s", msg_id, exc)
-        return True
+            return True
+
+    async def _renew_ownership(
+        self,
+        redis_conn: Redis,
+        stream: str,
+        msg_id: bytes,
+    ) -> bool:
+        """Reset idle time of a message or return False if others handle it."""
+        group = self.consumer_group_name
+        own_name = redis_conn.get_encoder().encode(self.consumer_name)
+        pending = await redis_conn.xpending_range(
+            stream,
+            group,
+            min=msg_id,
+            max=msg_id,
+            count=1,
+        )
+        if not pending:
+            # Usually another worker has already acknowledged the message.
+            # But if its entry was trimmed or deleted, or if this consumer
+            # was removed from the group, nobody else may execute it.
+            if not await redis_conn.xrange(stream, min=msg_id, max=msg_id, count=1):
+                return True
+            consumers = await redis_conn.xinfo_consumers(stream, group)
+            return all(consumer["name"] != own_name for consumer in consumers)
+        if pending[0]["consumer"] != own_name:
+            return False
+
+        # Read our own pending message once more, starting right before its id.
+        # Redis resets its idle time in the same step, and returns nothing if
+        # another worker has reclaimed the message in the meantime.
+        time_part, sequence = map(int, msg_id.split(b"-"))
+        if sequence:
+            previous_id = f"{time_part}-{sequence - 1}"
+        else:
+            previous_id = f"{time_part - 1}-{2**64 - 1}"
+        reread: Any = await redis_conn.xreadgroup(
+            group,
+            self.consumer_name,
+            {stream: previous_id},
+            count=1,
+        )
+        return any(own_id == msg_id for _, msgs in reread for own_id, _ in msgs)
+
+    async def _has_pending(self, redis_conn: Redis, stream: str | bytes) -> bool:
+        """Check whether any message of the group is not acknowledged yet."""
+        summary = await redis_conn.xpending(stream, self.consumer_group_name)
+        return bool(summary["pending"])
 
     async def listen(self) -> AsyncGenerator[AckableMessage, None]:
         """Listen to incoming messages."""
+        # Streams with messages that this worker has left to another one.
+        skipped_streams: set[str | bytes] = set()
         async with Redis(connection_pool=self.connection_pool) as redis_conn:
             while True:
                 logger.debug("Starting fetching new messages")
+                fetched_at = time.monotonic()
                 fetched = await redis_conn.xreadgroup(
                     self.consumer_group_name,
                     self.consumer_name,
@@ -337,8 +362,15 @@ class RedisStreamBroker(BaseRedisBroker):
                     count=self.count,
                 )
                 if not fetched:
-                    continue
-                fetched_at = time.monotonic()
+                    # Reclaim on idle streams only until everything is finished
+                    # there, in case the new owner of skipped messages stops.
+                    skipped_streams = {
+                        stream
+                        for stream in skipped_streams
+                        if await self._has_pending(redis_conn, stream)
+                    }
+                    if not skipped_streams:
+                        continue
                 for stream, msg_list in fetched:  # type: ignore[str-unpack]
                     for msg_id, msg in msg_list:  # type: ignore[str-unpack,union-attr]
                         if not await self._is_still_owned(
@@ -347,6 +379,8 @@ class RedisStreamBroker(BaseRedisBroker):
                             msg_id,  # type: ignore[arg-type]
                             fetched_at,
                         ):
+                            logger.debug("Skipping reclaimed message %s", msg_id)
+                            skipped_streams.add(stream)  # type: ignore[arg-type]
                             continue
                         logger.debug("Received message: %s", msg)
                         yield AckableMessage(
@@ -369,8 +403,8 @@ class RedisStreamBroker(BaseRedisBroker):
                         count=self.unacknowledged_batch_size,
                     )
                     await lock.release()
-                    results = await pipe.execute()
                     fetched_at = time.monotonic()
+                    results = await pipe.execute()
                     pending = results[1]
 
                     logger.debug(
@@ -385,6 +419,8 @@ class RedisStreamBroker(BaseRedisBroker):
                             msg_id,
                             fetched_at,
                         ):
+                            logger.debug("Skipping reclaimed message %s", msg_id)
+                            skipped_streams.add(stream)
                             continue
                         logger.debug("Received message: %s", msg)
                         yield AckableMessage(

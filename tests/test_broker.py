@@ -558,3 +558,96 @@ async def test_deleted_waiting_messages_are_not_lost(
         message = await asyncio.wait_for(messages.__anext__(), timeout=1)
         assert message.data == valid_broker_message.message
     await broker.shutdown()
+
+
+@pytest.mark.anyio
+async def test_waiting_messages_of_removed_consumer_are_not_lost(
+    redis_url: str,
+    valid_broker_message: BrokerMessage,
+) -> None:
+    """Test that removing a consumer does not drop messages it has fetched."""
+    queue_name = uuid.uuid4().hex
+    broker = RedisStreamBroker(
+        url=redis_url,
+        queue_name=queue_name,
+        consumer_group_name=uuid.uuid4().hex,
+        idle_timeout=200,
+    )
+    await broker.startup()
+    for _ in range(3):
+        await broker.kick(valid_broker_message)
+    messages = broker.listen()
+    await messages.__anext__()
+    await asyncio.sleep(0.3)
+
+    async with Redis(connection_pool=broker.connection_pool) as redis:
+        await redis.xgroup_delconsumer(
+            queue_name,
+            broker.consumer_group_name,
+            broker.consumer_name,
+        )
+
+    for _ in range(2):
+        message = await asyncio.wait_for(messages.__anext__(), timeout=1)
+        assert message.data == valid_broker_message.message
+    await broker.shutdown()
+
+
+@pytest.mark.anyio
+async def test_reclaimed_messages_return_without_new_messages(
+    redis_url: str,
+    valid_broker_message: BrokerMessage,
+) -> None:
+    """
+    Test that skipped messages are executed if their new owner stops.
+
+    No new message arrives, so they have to be reclaimed on an idle stream.
+    """
+    queue_name = uuid.uuid4().hex
+    broker = RedisStreamBroker(
+        url=redis_url,
+        queue_name=queue_name,
+        consumer_group_name=uuid.uuid4().hex,
+        idle_timeout=300,
+        xread_block=50,
+    )
+    await broker.startup()
+    for _ in range(3):
+        await broker.kick(valid_broker_message)
+    messages = broker.listen()
+    running = await messages.__anext__()
+    await running.ack()  # type: ignore[misc]
+    await asyncio.sleep(0.4)
+
+    async with Redis(connection_pool=broker.connection_pool) as redis:
+        # Another worker reclaims the waiting messages and never executes them.
+        await redis.xautoclaim(queue_name, broker.consumer_group_name, "other", 300)
+
+    for _ in range(2):
+        message = await asyncio.wait_for(messages.__anext__(), timeout=3)
+        await message.ack()  # type: ignore[misc]
+        assert message.data == valid_broker_message.message
+    await broker.shutdown()
+
+
+@pytest.mark.anyio
+async def test_running_message_is_not_reclaimed_without_new_messages(
+    redis_url: str,
+    valid_broker_message: BrokerMessage,
+) -> None:
+    """Test that a worker does not reclaim its own long task on an idle stream."""
+    broker = RedisStreamBroker(
+        url=redis_url,
+        queue_name=uuid.uuid4().hex,
+        consumer_group_name=uuid.uuid4().hex,
+        idle_timeout=200,
+        xread_block=50,
+    )
+    await broker.startup()
+    await broker.kick(valid_broker_message)
+    messages = broker.listen()
+    await messages.__anext__()
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(messages.__anext__(), timeout=0.6)
+    await broker.shutdown()
